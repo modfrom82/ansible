@@ -1,0 +1,107 @@
+---
+- name: Audit deployer SSH configuration
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    deployer_user: deployer
+    deployer_source_ip: "172.25.40.91"   # GitHub Actions runner IP로 수정
+    deployer_local_port: "222"
+    deployer_local_ip: "{{ ansible_default_ipv4.address }}"
+
+  tasks:
+    - name: Validate sshd configuration syntax
+      ansible.builtin.command:
+        argv: [/usr/sbin/sshd, -t]
+      register: sshd_syntax
+      changed_when: false
+      failed_when: false
+
+    - name: Get OpenSSH version
+      ansible.builtin.shell: /usr/sbin/sshd -V 2>&1 || true
+      args:
+        executable: /bin/bash
+      register: openssh_version
+      changed_when: false
+
+    - name: Get effective deployer configuration on port 222
+      ansible.builtin.command:
+        argv:
+          - /usr/sbin/sshd
+          - -T
+          - -C
+          - "user={{ deployer_user }},addr={{ deployer_source_ip }},laddr={{ deployer_local_ip }},lport={{ deployer_local_port }},host={{ inventory_hostname }}"
+      register: deployer_effective
+      changed_when: false
+      failed_when: false
+
+    - name: Inspect risky Match blocks in main sshd_config only
+      ansible.builtin.shell: |
+        python3 - <<'PY'
+        import re
+        from pathlib import Path
+
+        path = Path('/etc/ssh/sshd_config')
+        lines = path.read_text(encoding='utf-8', errors='replace').splitlines()
+        blocks = []
+        current = None
+
+        for lineno, original in enumerate(lines, 1):
+            line = re.sub(r'\s+#.*$', '', original).strip()
+            if not line or line.startswith('#'):
+                continue
+            if re.match(r'(?i)^match\s+', line):
+                if current:
+                    blocks.append(current)
+                current = {'line': lineno, 'condition': line, 'directives': []}
+                continue
+            if current:
+                current['directives'].append((lineno, line))
+
+        if current:
+            blocks.append(current)
+
+        for block in blocks:
+            condition = block['condition']
+            has_address = bool(re.search(r'(?i)(?:^|\s)address\s+', condition))
+            has_user = bool(re.search(r'(?i)(?:^|\s)user\s+', condition))
+            directives = {}
+            for lineno, line in block['directives']:
+                key = line.split(None, 1)[0].lower()
+                directives.setdefault(key, []).append((lineno, line))
+
+            if has_address and not has_user and (
+                'chrootdirectory' in directives or 'forcecommand' in directives
+            ):
+                print(f"RISK|match_line={block['line']}|condition={condition}")
+                for key in ('allowusers', 'forcecommand', 'chrootdirectory',
+                            'permittty', 'allowtcpforwarding', 'x11forwarding'):
+                    for lineno, value in directives.get(key, []):
+                        print(f"DETAIL|line={lineno}|value={value}")
+        PY
+      args:
+        executable: /bin/bash
+      register: risky_match
+      changed_when: false
+      failed_when: false
+
+    - name: Extract relevant deployer settings
+      ansible.builtin.set_fact:
+        deployer_settings: >-
+          {{
+            deployer_effective.stdout_lines
+            | select('match', '^(chrootdirectory|forcecommand|permittty|authenticationmethods|passwordauthentication|pubkeyauthentication|allowtcpforwarding|x11forwarding|allowusers|denyusers) ')
+            | list
+          }}
+
+    - name: Display audit result
+      ansible.builtin.debug:
+        msg:
+          host: "{{ inventory_hostname }}"
+          os: "{{ ansible_distribution }} {{ ansible_distribution_version }}"
+          openssh: "{{ openssh_version.stdout | trim }}"
+          sshd_syntax_rc: "{{ sshd_syntax.rc }}"
+          sshd_syntax_error: "{{ sshd_syntax.stderr | default('') }}"
+          deployer_effective: "{{ deployer_settings }}"
+          suspicious_main_config: "{{ risky_match.stdout_lines | default([]) }}"

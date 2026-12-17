@@ -3,7 +3,6 @@
 - name: Collect OS and Python information without remote Python
   hosts: all
   gather_facts: false
-  remote_user: koam
   become: true
   become_method: sudo
   become_user: root
